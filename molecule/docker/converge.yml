@@ -1,35 +1,50 @@
 ---
+# RULE: no play-level become. The role must never inherit global root —
+# role tasks declare become: true individually where they need it.
+# (Connection user in these containers is root anyway, but keep the shape
+# identical to the default scenario so the rule holds everywhere.)
 - name: Converge
   hosts: all
-  become: true
 
   vars:
     ansible_python_interpreter: auto
-#  roles:
-#    - {
-#        role: "{{ role_under_test | default('role_under_test') }}",
-#        firewall_used: docker,
-#        docker_test: true,
-#        preferred_python_version: "3"
-#      }
+
   pre_tasks:
-    - name: Update packages
-      apt: update_cache=yes
-      when: ansible_pkg_mgr=="apt"
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
 
-    - name: Update packages
-      dnf: update_cache=yes
-      when: ansible_pkg_mgr=="dnf"
+    - name: Set default facts
+      ansible.builtin.set_fact:
+        remote_ip_address: "{{ ansible_host }}"
 
-    - name: Update packages
-      yum: update_cache=yes
-      when: ansible_pkg_mgr=="yum"
+    # geerlingguy images ship with empty/stale apt lists — refresh before the
+    # role installs packages. cache_valid_time keeps idempotence green;
+    # retries ride out unattended-upgrades holding the dpkg lock.
+    # This pre_task carries its own become: it is NOT inherited by the role.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
 
   tasks:
-   - name: Apply role runtime
-     include_role:
-       name: "{{ role_under_test | default('role_under_test') }}"
-     vars:
-       firewall_used: docker,
-       docker_test: true,
-       preferred_python_version: "3"
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
+      vars:
+        firewall_used: docker
+        docker_test: true
+        preferred_python_version: "3"
+        # two simulated clients: one append-only, one unrestricted write
+        borg_clients:
+          - name: client1
+            key: "{{ lookup('ansible.builtin.file', playbook_dir + '/../default/files/client1_ed25519.pub') }}"
+            append_only: true
+          - name: client2
+            key: "{{ lookup('ansible.builtin.file', playbook_dir + '/../default/files/client2_ed25519.pub') }}"
+            append_only: false
