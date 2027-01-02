@@ -1,9 +1,22 @@
 ---
+# Legacy interface preserved verbatim (sa_borg_server defaults).
+
 borg_user: backup
 borg_group: backup
 
+# Home of the borg user AND root of the per-client repo layout
+# ({{ borg_data_dir }}/repos/<client name>).
 borg_data_dir: "/home/{{ borg_user }}"
 
+# List of client dicts:
+#   - name: <repo suffix, becomes {{ borg_data_dir }}/repos/<name>>
+#     key: <ssh public key line for the client>
+#     append_only: true|false  (optional, default false)
+# Each client gets a repo directory plus an authorized_keys entry for
+# {{ borg_user }} whose command= restriction only permits
+# `borg serve --restrict-to-path` inside that client's repo directory.
 borg_clients: []
 
+# Server-wide append-only default: when true, every client key is served
+# with --append-only (per-client append_only: true forces it as well).
 borg_append_only: false
