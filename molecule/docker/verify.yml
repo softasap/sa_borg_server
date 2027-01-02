@@ -1,0 +1,5 @@
+---
+# Same GOLD as the default scenario (imported to avoid drift between the
+# two copies); the docker_test host-vars in molecule.yml gate the sshd
+# transport ensure inside containers.
+- import_playbook: ../default/verify.yml

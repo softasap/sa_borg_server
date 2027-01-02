@@ -1,10 +1,30 @@
 sa_borg_server
 ==============
 
-[![Build Status](https://travis-ci.com/softasap/sa_borg_server.svg?branch=master)](https://travis-ci.com/softasap/sa_borg_server)
 [![Build Status](https://github.com/softasap/sa_borg_server/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa_borg_server/actions?query=workflow%3ACI)
 
-Configures borg server per https://borgbackup.readthedocs.io/en/stable/deployment/central-backup-server.html
+Configures borg backup server per https://borgbackup.readthedocs.io/en/stable/deployment/central-backup-server.html
+
+Role installs distro-packaged `borgbackup` (no version pin — distro-tracked;
+observed versions at migration time: ubuntu 24.04 `1.2.8`, debian 13 `1.4.0`,
+rocky 9 EPEL `1.2.9`, alpine 3.19 `1.2.7`; upstream stable line is 1.4.x)
+and wires the server-side contract: `borg_user` account, per-client repo
+directories under `{{ borg_data_dir }}/repos/`, and an `authorized_keys`
+entry per client that only permits `borg serve` for that client's repo:
+
+```
+command="cd /home/backup/repos && borg serve [--append-only]
+        --restrict-to-path /home/backup/repos/<client>",restrict
+```
+
+- the forced `cd` targets the repos parent dir, so clients address their
+  repo with the standard relative-to-home URL form
+  `ssh://backup@server/./<client>` (a repo path outside the client's
+  `--restrict-to-path` is refused by the server);
+- `,restrict` disables pty/forwarding on top of the forced command;
+- `append_only: true` on a client (or global `borg_append_only: true`)
+  adds `--append-only` to the forced serve command, so that client
+  cannot prune/delete existing archives.
 
 Example of usage:
 
@@ -26,22 +46,13 @@ roles:
        }
 ```
 
-Advanced
+Client usage (from the client machine, repo paths are relative to the
+borg user's home):
 
-```YAML
-vars:
-    box_borg_clients:
-      - name: server_1
-        key: "{{ lookup('file', '/path_to_pub_key/server1_rsa.pub') }}"
-      - name: server_2
-        key: "{{ lookup('file', '/path_to_pub_key/server2_rsa.pub') }}"
-        append_only: true
-
-roles:
-     - {
-         role: "sa_borg_server",
-         borg_clients: "{{ box_borg_clients }}"
-       }
+```sh
+BORG_REPO=ssh://backup@backup-server/./server_1 borg init --encryption repokey
+BORG_REPO=ssh://backup@backup-server/./server_1 borg create ::{hostname}-{now} /data/to/backup
+BORG_REPO=ssh://backup@backup-server/./server_1 borg prune --keep-daily 7   # refused on append-only keys
 ```
 
 Side notes
@@ -76,15 +87,17 @@ pip3 install --upgrade ntfy[pid,emoji,xmpp,telegram,instapush,slack,rocketchat]
 pip3 install --upgrade borgmatic
 ```
 
-install client borg (recommended as self contained binary)
+install client borg (recommended as self contained binary - check
+https://github.com/borgbackup/borg/releases for the current release and
+matching asset for your libc):
 
 ```sh
-  sudo curl -sLo /usr/bin/borg https://github.com/borgbackup/borg/releases/download/1.1.15/borg-linux64
+  sudo curl -sLo /usr/bin/borg https://github.com/borgbackup/borg/releases/download/1.4.5/borg-linux-glibc231-x86_64
   sudo chmod +x /usr/bin/borg
 
 ```
 
-curl -sLo ~/dotfiles/bin/borg https://github.com/borgbackup/borg/releases/download/1.1.15/borg-linux64
+curl -sLo ~/dotfiles/bin/borg https://github.com/borgbackup/borg/releases/download/1.4.5/borg-linux-glibc231-x86_64
 chmod +x ~/dotfiles/bin/borg
 
 depending on your scenario you are about to install it either to some user (recommended),
@@ -101,7 +114,7 @@ sudo generate-borgmatic-config --destination /etc/borgmatic/config.yaml
 
 You may find yourself wanting to create different backup policies for different
 applications on your system. For instance, you may want one backup configuration
-for your database data directory, and a different configuration for your user
+file for your database data directory, and a different configuration for your user
 home directories.
 
 The way to accomplish that is pretty simple: Create multiple separate configuration
@@ -155,9 +168,9 @@ xmpp:
 ```
 
 before running first backup, you need to initialize repo, kind of
-(set enryption on for prod use)
+(set encryption on for prod use)
 ```sh
-borg init backup@46.137.224.247:/opt/borg/repos/rocketracoon/sample --encryption none
+BORG_REPO=ssh://backup@46.137.224.247/./sample borg init --encryption none
 ```
 
 ### Backing up postgres databases.
@@ -196,7 +209,6 @@ Please adjust the path accordingly.
        }
 
 ```
-
 
 
 

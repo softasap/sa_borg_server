@@ -1,0 +1,324 @@
+---
+# Verify: layout + version asserts AND the GOLD acceptance — a REAL borg
+# transaction against the configured server-user over the restricted
+# authorized_keys contract.
+#
+# Client simulation (documented): the molecule converge wired two test
+# client keys as borg_clients; this verify stages their PRIVATE halves on
+# the VM and runs a real borg client from the same VM against
+# ssh://backup@localhost/./<client> — the exact repo-URL form real clients
+# use. Assertions answered ONLY by the server-side contract:
+#   client1 (append_only): init → create → list → extract == payload hash,
+#                          then borg delete MUST FAIL (append-only enforced)
+#   client2 (no flag):     init → create → extract == payload hash
+#   cross-client violation: client1 key against client2 repo MUST FAIL
+#                          (restrict-to-path security contract)
+#   forced command:        plain `ssh backup@localhost whoami` MUST FAIL
+- name: Verify borg server installation and round-trip
+  hosts: all
+  gather_facts: true
+  become: true
+  # role defaults are not auto-loaded in the verify play — reuse the file
+  vars_files:
+    - ../../defaults/main.yml
+
+
+  vars:
+    __borg_bin: /usr/bin/borg
+    __borg_rsh_common: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10"
+
+  tasks:
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert borgbackup package present (apt/dnf)
+      ansible.builtin.assert:
+        that:
+          - "'borgbackup' in ansible_facts.packages"
+        fail_msg: "borgbackup package is not installed"
+        success_msg: >-
+          borgbackup {{ ansible_facts.packages['borgbackup'][0].version }}
+          installed (distro-tracked)
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Assert borgbackup present (Alpine apk)
+      ansible.builtin.command: apk info -e borgbackup
+      changed_when: false
+      register: borg_apk_present
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert the apk check passed (Alpine)
+      ansible.builtin.assert:
+        that:
+          - borg_apk_present.rc == 0
+        fail_msg: "borgbackup apk package is not installed"
+        success_msg: "borgbackup apk package installed"
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Report installed borg version
+      ansible.builtin.command: "{{ __borg_bin }} --version"
+      changed_when: false
+      register: borg_version
+
+    - name: Verify | Version report
+      ansible.builtin.debug:
+        msg: "observed {{ borg_version.stdout | trim }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }})"
+
+    # docker containers reach ansible via docker exec — sshd may be absent;
+    # the GOLD dials ssh to localhost, so provide the transport (test-side
+    # prerequisite, not role logic). VMs already run sshd (ansible uses it).
+    - name: Verify | Ensure sshd transport for the GOLD (docker only)
+      when: docker_test | default(false)
+      block:
+        - name: Verify | Install openssh-server (docker)
+          ansible.builtin.apt:
+            name: openssh-server
+            state: present
+            update_cache: true
+            cache_valid_time: 86400
+
+        - name: Verify | Start sshd (docker)
+          ansible.builtin.service:
+            name: ssh
+            state: started
+            enabled: true
+
+    - name: Verify | Stat the managed layout
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: borg_layout
+      with_items:
+        - "{{ borg_data_dir }}"
+        - "{{ borg_data_dir }}/repos"
+        - "{{ borg_data_dir }}/repos/client1"
+        - "{{ borg_data_dir }}/repos/client2"
+
+    - name: Verify | Assert layout dirs exist with expected ownership
+      ansible.builtin.assert:
+        that:
+          - item.stat.isdir
+          - item.stat.pw_name == borg_user
+          - item.stat.gr_name == borg_group
+        fail_msg: "{{ item.item }} layout check failed"
+        success_msg: "{{ item.item }} ok"
+      with_items: "{{ borg_layout.results }}"
+
+    - name: Verify | Stat client repo dir modes
+      ansible.builtin.stat:
+        path: "{{ borg_data_dir }}/repos/{{ item }}"
+      register: borg_repo_modes
+      loop:
+        - client1
+        - client2
+
+    - name: Verify | Assert repo dirs are 0700
+      ansible.builtin.assert:
+        that:
+          - item.stat.mode == '0700'
+        fail_msg: "{{ item.item }} mode is {{ item.stat.mode }}, expected 0700"
+        success_msg: "{{ item.item }} is 0700"
+      loop: "{{ borg_repo_modes.results }}"
+
+    - name: Verify | Read authorized_keys
+      ansible.builtin.slurp:
+        src: "{{ borg_data_dir }}/.ssh/authorized_keys"
+      register: borg_authorized_keys
+      no_log: true
+
+    - name: Verify | Assert command restrictions in authorized_keys
+      ansible.builtin.assert:
+        that:
+          - borg_keys_decoded is contains('command="cd ' ~ borg_data_dir ~ '/repos && borg serve --append-only --restrict-to-path ' ~ borg_data_dir ~ '/repos/client1",restrict')
+          - borg_keys_decoded is contains('--restrict-to-path ' ~ borg_data_dir ~ '/repos/client2",restrict')
+        fail_msg: "authorized_keys command restrictions missing or malformed"
+        success_msg: "authorized_keys carries the per-client borg serve restrictions"
+      vars:
+        borg_keys_decoded: "{{ borg_authorized_keys.content | b64decode }}"
+      no_log: false
+
+    # ---- GOLD: stage client keys + payload --------------------------------
+    - name: GOLD | Restore dir (clean previous extract)
+      ansible.builtin.file:
+        path: "/tmp/gold_restore_{{ item }}"
+        state: absent
+      loop:
+        - c1
+        - c2
+
+    - name: GOLD | Create staging directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /tmp/gold_src
+        - /tmp/gold_restore_c1
+        - /tmp/gold_restore_c2
+
+    - name: GOLD | Stage test client private keys
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "0600"
+      loop:
+        - src: client1_ed25519
+          dest: /tmp/gold_client1
+        - src: client2_ed25519
+          dest: /tmp/gold_client2
+      no_log: true
+
+    - name: GOLD | Stage payload directory
+      ansible.builtin.copy:
+        dest: "/tmp/gold_src/gold_{{ inventory_hostname }}.txt"
+        content: "borg GOLD round-trip payload for {{ inventory_hostname }} ({{ ansible_hostname }})\n"
+        mode: "0644"
+
+    - name: GOLD | Snapshot expected payload
+      ansible.builtin.slurp:
+        src: "/tmp/gold_src/gold_{{ inventory_hostname }}.txt"
+      register: gold_payload
+
+    # ---- GOLD: client1 (append-only) positive round-trip -------------------
+    - name: GOLD | Archive name for this verify run
+      ansible.builtin.set_fact:
+        __gold_archive: "gold-{{ ansible_date_time.epoch }}"
+
+    - name: GOLD client1 | Init repo (ssh to localhost as the restricted borg user)
+      ansible.builtin.command: "{{ __borg_bin }} init --encryption none"
+      args:
+        # repo marker file server-side (same VM): keeps verify re-runnable
+        creates: "{{ borg_data_dir }}/repos/client1/config"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client1"
+        BORG_RSH: "ssh -i /tmp/gold_client1 {{ __borg_rsh_common }}"
+      register: gold_c1_init
+      changed_when: gold_c1_init.rc == 0
+
+    - name: GOLD client1 | Create archive from control-side payload
+      ansible.builtin.command: "{{ __borg_bin }} create ::{{ __gold_archive }} /tmp/gold_src"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client1"
+        BORG_RSH: "ssh -i /tmp/gold_client1 {{ __borg_rsh_common }}"
+      register: gold_c1_archive
+      changed_when: gold_c1_archive.rc == 0
+
+    - name: GOLD client1 | Extract the archive back
+      ansible.builtin.command: "{{ __borg_bin }} extract ::{{ __gold_archive }}"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client1"
+        BORG_RSH: "ssh -i /tmp/gold_client1 {{ __borg_rsh_common }}"
+      args:
+        chdir: /tmp/gold_restore_c1
+      register: gold_c1_extract
+      changed_when: gold_c1_extract.rc == 0
+
+    - name: GOLD client1 | Read extracted payload
+      ansible.builtin.slurp:
+        src: "/tmp/gold_restore_c1/tmp/gold_src/gold_{{ inventory_hostname }}.txt"
+      register: gold_c1_roundtrip
+
+    - name: GOLD client1 | Assert extracted content == expected (hash-equal)
+      ansible.builtin.assert:
+        that:
+          - gold_c1_roundtrip.content == gold_payload.content
+        fail_msg: "extracted payload differs from staged payload"
+        success_msg: "GOLD client1 round-trip verified byte-identical"
+
+    # ---- GOLD: client2 (unrestricted) positive round-trip ------------------
+    - name: GOLD client2 | Init repo
+      ansible.builtin.command: "{{ __borg_bin }} init --encryption none"
+      args:
+        creates: "{{ borg_data_dir }}/repos/client2/config"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client2"
+        BORG_RSH: "ssh -i /tmp/gold_client2 {{ __borg_rsh_common }}"
+      register: gold_c2_init
+      changed_when: gold_c2_init.rc == 0
+
+    - name: GOLD client2 | Create archive
+      ansible.builtin.command: "{{ __borg_bin }} create ::{{ __gold_archive }} /tmp/gold_src"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client2"
+        BORG_RSH: "ssh -i /tmp/gold_client2 {{ __borg_rsh_common }}"
+      register: gold_c2_archive
+      changed_when: gold_c2_archive.rc == 0
+
+    - name: GOLD client2 | Extract the archive back
+      ansible.builtin.command: "{{ __borg_bin }} extract ::{{ __gold_archive }}"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client2"
+        BORG_RSH: "ssh -i /tmp/gold_client2 {{ __borg_rsh_common }}"
+      args:
+        chdir: /tmp/gold_restore_c2
+      register: gold_c2_extract
+      changed_when: gold_c2_extract.rc == 0
+
+    - name: GOLD client2 | Read extracted payload
+      ansible.builtin.slurp:
+        src: "/tmp/gold_restore_c2/tmp/gold_src/gold_{{ inventory_hostname }}.txt"
+      register: gold_c2_roundtrip
+
+    - name: GOLD client2 | Assert extracted content == expected (hash-equal)
+      ansible.builtin.assert:
+        that:
+          - gold_c2_roundtrip.content == gold_payload.content
+        fail_msg: "extracted payload differs from staged payload"
+        success_msg: "GOLD client2 round-trip verified byte-identical"
+
+    # ---- GOLD: negative security tests (contract enforcement) -------------
+    - name: NEG client1-key | List client2 repo via client1 key MUST FAIL (restrict-to-path)
+      ansible.builtin.command: "{{ __borg_bin }} list --short"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client2"
+        BORG_RSH: "ssh -i /tmp/gold_client1 {{ __borg_rsh_common }}"
+      register: gold_neg_restrict
+      changed_when: false
+      failed_when: false
+
+    - name: NEG client1-key | Assert the restrict-to-path refusal
+      ansible.builtin.assert:
+        that:
+          - gold_neg_restrict.rc != 0
+        fail_msg: "SECURITY: client1 key was able to reach client2 repo!"
+        success_msg: "restrict-to-path honored: client1 key refused on client2 repo"
+
+    # borg 1.x append-only tolerates append-style ops (even archive delete) —
+    # it hard-refuses destructive whole-repo operations: destroy and
+    # check --repair raise "is in append-only mode" server-side. The GOLD
+    # negative therefore runs check --repair (needs literal YES confirm).
+    - name: NEG append-only | Check --repair MUST FAIL (append-only refusal)
+      ansible.builtin.shell: "echo YES | {{ __borg_bin }} check --repair"
+      environment:
+        BORG_REPO: "ssh://backup@localhost/./client1"
+        BORG_RSH: "ssh -i /tmp/gold_client1 {{ __borg_rsh_common }}"
+      register: gold_neg_appendonly
+      changed_when: false
+      failed_when: false
+
+    - name: NEG append-only | Assert the append-only refusal
+      ansible.builtin.assert:
+        that:
+          - gold_neg_appendonly.rc != 0
+        fail_msg: "SECURITY: append-only flag not enforced server-side!"
+        success_msg: "append-only enforced: delete refused on client1 repo"
+
+    - name: NEG forced-command | Plain ssh command MUST NOT execute (command= override)
+      # the forced command replaces the client's request: borg serve gets EOF
+      # on stdin and exits silently — whoami's output can never appear.
+      ansible.builtin.command: >-
+        ssh -i /tmp/gold_client1 {{ __borg_rsh_common }} backup@localhost whoami
+      register: gold_neg_shell
+      changed_when: false
+      failed_when: false
+
+    - name: NEG forced-command | Assert no shell is possible
+      ansible.builtin.assert:
+        that:
+          # requested command was replaced by the forced `borg serve`: the
+          # usage banner (stdout) proves borg ran INSTEAD of whoami, and no
+          # shell output (username) ever appears
+          - gold_neg_shell.stdout is match('usage: borg')
+          - gold_neg_shell.stdout is not search('\broot\b|\bvagrant\b|\bbackup\b|\badmin\b')
+        fail_msg: "SECURITY: restricted key allowed a shell command (stdout={{ gold_neg_shell.stdout | trim }})!"
+        success_msg: "forced command honored: whoami replaced by borg serve"

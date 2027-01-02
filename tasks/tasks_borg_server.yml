@@ -1,103 +1,141 @@
 ---
+# BorgBackup server. Legacy flow ported task by task (sa_borg_server
+# tasks_borg_server.yml): epel bootstrap (EL) -> install -> group -> user ->
+# repo dirs -> restricted authorized_keys per client.
+#
+# borg stays DISTRO-TRACKED (§2i): the role's value is the server-side
+# layout + ssh command-restriction contract, not a borg pin.
+#
+# Security contract (upgraded from legacy, verified by molecule GOLD):
+#   authorized_keys option per client key:
+#     command="cd <data_dir>/repos && borg serve [--append-only]
+#             --restrict-to-path <data_dir>/repos/<client>",restrict
+#   - the forced `cd` to the repos PARENT (legacy cd'd into the repo dir
+#     itself, which breaks the standard ssh://user@host/./client repo URL
+#     form: borg resolves relative paths against the serve process cwd) —
+#     fix documented in README + session notes;
+#   - legacy typo `",restrict'` (stray quote corrupting the option list)
+#     fixed to the canonical `,restrict`;
+#   - `restrict` disables pty/forwarding on top of the forced command
+#     (evident legacy intent).
 
-  - name: Check if epelrelease is installed
-    yum:
-        list=epel-release*
-    register: epel
-    when: ansible_distribution == 'CentOS' or ansible_distribution == 'Red Hat Enterprise Linux'
+- name: Borg | Install EPEL repository (EL — borgbackup lives in EPEL)
+  ansible.builtin.package:
+    name: epel-release
+    state: present
+  become: true
+  retries: 5
+  delay: 30
+  register: borg_epel
+  until: borg_epel is not failed
+  when: ansible_os_family == 'RedHat'
+  tags:
+    - borg
 
-  - name: Borg | Epel dependency
-    shell: yum -y makecache && yum -y install epel-release
-    become: yes
-    register: result
-    until: result is succeeded
-    retries: 3
-    when: (ansible_distribution == 'CentOS' or ansible_distribution == 'Red Hat Enterprise Linux') and epel.results[0].yumstate == 'installed'
-    tags:
-      - borg
-      - skip_ansible_lint
+- name: Borg | Install borgbackup (Debian family)
+  ansible.builtin.apt:
+    name: borgbackup
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  become: true
+  retries: 5
+  delay: 30
+  register: borg_install
+  until: borg_install is not failed
+  when: ansible_os_family == 'Debian'
+  tags:
+    - borg
 
-  - name: Borg | Install package
-    apt:
-      update_cache: yes
-      name: borgbackup
-      state: present
-    become: yes
-    when: ansible_os_family in ["Debian"]
-    tags:
-      - borg
+- name: Borg | Install borgbackup (EL via EPEL)
+  ansible.builtin.package:
+    name: borgbackup
+    state: present
+  become: true
+  retries: 5
+  delay: 30
+  register: borg_install
+  until: borg_install is not failed
+  when: ansible_os_family == 'RedHat'
+  tags:
+    - borg
 
-  - name: Borg | Install package
-    package:
-      name: borgbackup
-      state: present
-    become: yes
-    when: ansible_os_family not in ["Debian"]
-    tags:
-      - borg
+# bash is the login shell of the borg user below; generic/alpine319 ships
+# busybox only and sshd runs forced commands via the user's login shell —
+# without bash every restricted key login would fail before borg serve.
+- name: Borg | Refresh apk index (Alpine, changed_when off to keep idempotence)
+  ansible.builtin.command: apk update
+  become: true
+  changed_when: false
+  when: ansible_os_family == 'Alpine'
+  tags:
+    - borg
 
-  - name: Borg | Create group
-    group:
-      name: "{{ borg_group }}"
-      state: present
-    become: yes
-    tags:
-      - borg
+- name: Borg | Install borgbackup + bash (Alpine)
+  community.general.apk:
+    name:
+      - borgbackup
+      - bash
+    state: present
+  become: true
+  register: borg_install
+  until: borg_install is not failed
+  when: ansible_os_family == 'Alpine'
+  tags:
+    - borg
 
-  - name: Borg | Create user
-    user:
-      name: "{{ borg_user }}"
-      shell: /bin/bash
-      home: "{{ borg_data_dir }}"
-      group: "{{ borg_group }}"
-      groups: []
-    become: yes
-    tags:
-      - borg
+- name: Borg | Create group
+  ansible.builtin.group:
+    name: "{{ borg_group }}"
+    state: present
+  become: true
+  tags:
+    - borg
 
-  - name: Borg | Create repo directories
-    file:
-      path: "{{ borg_data_dir }}/repos/{{ item.name }}"
-      state: directory
-      owner: "{{ borg_user }}"
-      group: "{{ borg_group }}"
-      mode: "u=rwx,g=,o="
-    with_items:
-      - "{{ borg_clients }}"
-    become: yes
-    tags:
-      - borg
+- name: Borg | Create user
+  ansible.builtin.user:
+    name: "{{ borg_user }}"
+    shell: /bin/bash
+    home: "{{ borg_data_dir }}"
+    group: "{{ borg_group }}"
+    groups: []
+    # pubkey-only service account: shadow '*' denies password login but does
+    # NOT lock the account — a '!' (locked) account is refused by sshd on
+    # Alpine (UsePAM no) even with a valid authorized key.
+    password: "*"
+    password_lock: false
+  become: true
+  tags:
+    - borg
 
+- name: Borg | Create per-client repo directories
+  ansible.builtin.file:
+    path: "{{ borg_data_dir }}/repos/{{ item.name }}"
+    state: directory
+    owner: "{{ borg_user }}"
+    group: "{{ borg_group }}"
+    mode: "u=rwx,g=,o="
+  with_items:
+    - "{{ borg_clients }}"
+  become: true
+  tags:
+    - borg
+
+# Single loop replacing the legacy with/without-append-only pair — the two
+# legacy tasks differed only in the --append-only flag. no_log: the loop
+# items carry client ssh public keys (and command options) worth not echoing.
 # https://borgbackup.readthedocs.io/en/stable/usage/notes.html#append-only-mode
-  - name: Borg | Add keys with append only mode
-    authorized_key:
-      user: "{{ borg_user }}"
-      key: "{{ item.key }}"
-      key_options: >-
-          command="cd {{ borg_data_dir }}/repos/{{ item.name }} &&
-          borg serve
-          --append-only
-          --restrict-to-path {{ borg_data_dir }}/repos/{{ item.name }}
-          ",restrict'
-    with_items:
-      - "{{ borg_clients }}"
-    when: item.append_only | default(false) or borg_append_only
-    become: yes
-    tags:
-      - borg
-
-  - name: Borg | Add keys without append only mode
-    authorized_key:
-      user: "{{ borg_user }}"
-      key: "{{ item.key }}"
-      key_options: >-
-          command="cd {{ borg_data_dir }}/repos/{{ item.name }} &&
-          borg serve
-          --restrict-to-path {{ borg_data_dir }}/repos/{{ item.name }}
-          ",restrict'
-    with_items:
-      - "{{ borg_clients }}"
-    when: not (item.append_only | default(false) or borg_append_only)
-    become: yes
-    tags:
-      - borg
+- name: Borg | Install restricted client keys (command= forces borg serve into the client repo)
+  ansible.posix.authorized_key:
+    user: "{{ borg_user }}"
+    key: "{{ item.key }}"
+    key_options: >-
+      command="cd {{ borg_data_dir }}/repos && borg serve{{
+      ' --append-only' if (item.append_only | default(false)) or borg_append_only else '' }}
+      --restrict-to-path {{ borg_data_dir }}/repos/{{ item.name }}",restrict
+  with_items:
+    - "{{ borg_clients }}"
+  become: true
+  no_log: true
+  tags:
+    - borg
